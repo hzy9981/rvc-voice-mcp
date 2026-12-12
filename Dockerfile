@@ -41,7 +41,7 @@ RUN pip install --no-cache-dir \
     soundfile \
     scipy \
     torchcrepe \
-    "mcp[cli]>=1.6.0"
+    "mcp[cli]>=1.6.0,<2.0.0"
 
 RUN mkdir -p /opt/RVC/assets/hubert /opt/RVC/assets/rmvpe /opt/RVC/assets/pretrained_v2 \
     && wget -q -O /opt/RVC/assets/hubert/hubert_base.pt https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/hubert_base.pt \
