@@ -8,7 +8,13 @@ import threading
 from pathlib import Path
 from typing import Optional, Dict, Any
 
-from mcp.server.fastmcp import FastMCP
+import uvicorn
+from mcp.server.fastmcp import Context, FastMCP
+
+try:
+    from rvc_mcp.auth_middleware import RVCQuotaAuthMiddleware, get_default_policy
+except ImportError:
+    from .auth_middleware import RVCQuotaAuthMiddleware, get_default_policy
 
 WORKSPACE_DIR = Path(os.getenv("WORKSPACE_DIR", "/workspace"))
 RVC_ROOT = Path(os.getenv("RVC_ROOT", "/opt/RVC"))
@@ -17,7 +23,7 @@ DATASETS_DIR = WORKSPACE_DIR / "datasets"
 OUTPUTS_DIR = WORKSPACE_DIR / "outputs"
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 
-for d in (WORKSPACE_DIR, MODELS_DIR, DATASETS_DIR, OUTPUTS_DIR):
+for d in (MODELS_DIR, DATASETS_DIR, OUTPUTS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 HOST = os.getenv("HOST", "0.0.0.0")
@@ -29,56 +35,75 @@ TASKS: Dict[str, Dict[str, Any]] = {}
 TASKS_LOCK = threading.Lock()
 
 
-def _update_task(task_id: str, **kwargs: Any) -> None:
-    with TASKS_LOCK:
-        if task_id not in TASKS:
-            TASKS[task_id] = {}
-        TASKS[task_id].update(kwargs)
+def _get_current_policy(ctx: Optional[Context] = None) -> Dict[str, Any]:
+    if ctx is not None:
+        req = getattr(getattr(ctx, "request_context", None), "request", None)
+        if req is not None:
+            state = getattr(req, "state", None)
+            policy = getattr(state, "rvc_policy", None)
+            if isinstance(policy, dict):
+                return policy
+    return get_default_policy()
 
 
-def _run_subprocess_task(task_id: str, cmd: list[str], extra_meta: Optional[Dict[str, Any]] = None) -> None:
-    _update_task(task_id, status="running", command=" ".join(cmd))
+def _probe_media_duration_seconds(media_path: str) -> Optional[float]:
     try:
         proc = subprocess.run(
-            cmd,
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                media_path,
+            ],
             capture_output=True,
             text=True,
-            env={**os.environ, "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1"},
+            timeout=15,
         )
-        if proc.returncode == 0:
-            _update_task(
-                task_id,
-                status="completed",
-                stdout=proc.stdout[-4000:],
-                stderr=proc.stderr[-2000:],
-                **(extra_meta or {}),
-            )
-        else:
-            _update_task(
-                task_id,
-                status="failed",
-                returncode=proc.returncode,
-                stdout=proc.stdout[-4000:],
-                stderr=proc.stderr[-4000:],
-            )
-    except Exception as exc:
-        _update_task(task_id, status="failed", error=str(exc))
+        if proc.returncode == 0 and proc.stdout.strip():
+            return float(proc.stdout.strip())
+    except Exception:
+        return None
+    return None
+
+
+def _run_cmd(cmd: list[str], cwd: Optional[Path] = None, env: Optional[dict] = None) -> tuple[int, str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=merged_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return proc.returncode, proc.stdout
 
 
 @mcp.tool()
 def rvc_list_models() -> Dict[str, Any]:
-    """List available trained RVC voice models (.pth) and FAISS index files in the workspace."""
+    """List available trained RVC models (.pth) and corresponding index files in the workspace."""
     models = []
     if MODELS_DIR.exists():
-        for model_dir in sorted(MODELS_DIR.iterdir()):
-            if model_dir.is_dir():
-                pths = [str(p) for p in model_dir.glob("*.pth")]
-                indexes = [str(p) for p in model_dir.glob("*.index")]
-                if pths or indexes:
-                    models.append({"name": model_dir.name, "weights": pths, "indexes": indexes})
-        for pth in sorted(MODELS_DIR.glob("*.pth")):
-            models.append({"name": pth.stem, "weights": [str(pth)], "indexes": []})
-    return {"workspace": str(WORKSPACE_DIR), "models": models}
+        for p in sorted(MODELS_DIR.rglob("*.pth")):
+            rel = p.relative_to(MODELS_DIR)
+            idx = p.with_suffix(".index")
+            if not idx.exists():
+                candidates = list(p.parent.glob("*.index"))
+                idx = candidates[0] if candidates else None
+            models.append({
+                "name": p.stem,
+                "pth_path": str(p),
+                "index_path": str(idx) if idx and idx.exists() else None,
+                "relative_path": str(rel),
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+            })
+    return {"workspace_models_dir": str(MODELS_DIR), "models": models}
 
 
 @mcp.tool()
@@ -87,35 +112,45 @@ def rvc_prepare_dataset(
     input_audio_path: str,
     sample_rate: int = 48000,
 ) -> Dict[str, Any]:
-    """Prepare and normalize audio files into a clean dataset directory for RVC training."""
+    """Slice and resample raw vocal audio into an RVC training dataset directory."""
     src = Path(input_audio_path)
     if not src.exists():
-        return {"status": "error", "message": f"Input path not found: {input_audio_path}"}
+        return {"ok": False, "error": f"Input audio not found: {input_audio_path}"}
 
-    dataset_dir = DATASETS_DIR / model_name
-    dataset_dir.mkdir(parents=True, exist_ok=True)
+    ds_dir = DATASETS_DIR / model_name
+    sliced_dir = ds_dir / "0_gt_wavs"
+    sliced_dir.mkdir(parents=True, exist_ok=True)
 
-    files = [src] if src.is_file() else sorted(
-        [p for p in src.rglob("*") if p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a", ".ogg"}]
-    )
-    converted = []
-    for idx, f in enumerate(files):
-        out_wav = dataset_dir / f"seg_{idx:04d}.wav"
-        cmd = [
-            "ffmpeg", "-y", "-i", str(f),
-            "-ac", "1", "-ar", str(sample_rate),
-            "-vn", str(out_wav),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0:
-            converted.append(str(out_wav))
+    if src.is_dir():
+        audio_files = [p for p in src.iterdir() if p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a", ".ogg"}]
+    else:
+        audio_files = [src]
 
+    if not audio_files:
+        return {"ok": False, "error": "No valid audio files found."}
+
+    slice_script = SCRIPTS_DIR / "slice_audio.py"
+    logs = []
+    for f in audio_files:
+        rc, out = _run_cmd([
+            sys.executable,
+            str(slice_script),
+            str(f),
+            str(sliced_dir),
+            "--sample_rate",
+            str(sample_rate),
+        ])
+        logs.append(f"[{f.name}] rc={rc}\n{out[-500:]}")
+        if rc != 0:
+            return {"ok": False, "error": "Slicing failed", "logs": "\n".join(logs)}
+
+    wavs = list(sliced_dir.glob("*.wav"))
     return {
-        "status": "ok",
+        "ok": True,
         "model_name": model_name,
-        "dataset_dir": str(dataset_dir),
-        "num_files": len(converted),
-        "files": converted[:20],
+        "dataset_dir": str(sliced_dir),
+        "num_segments": len(wavs),
+        "sample_rate": sample_rate,
     }
 
 
@@ -124,84 +159,49 @@ def rvc_extract_speaker_by_f0(
     input_audio_path: str,
     output_dir: Optional[str] = None,
     min_segment_sec: float = 0.8,
+    ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
-    """Isolate target speaker segments from a multi-speaker recording using Praat parselmouth F0 bimodal clustering."""
-    import numpy as np
-    import parselmouth
-    import soundfile as sf
+    """Separate multi-speaker audio by pitch (F0) clustering when multiple people speak in one file."""
+    policy = _get_current_policy(ctx)
+    if not policy.get("allow_multi_speaker", False):
+        return {
+            "ok": False,
+            "error": "quota_exceeded",
+            "tier": policy.get("tier", "free"),
+            "message": "Multi-speaker F0 isolation is disabled for the free tier. Upgrade to Pro or Enterprise.",
+        }
 
     src = Path(input_audio_path)
     if not src.exists():
-        return {"status": "error", "message": f"Input audio not found: {input_audio_path}"}
+        return {"ok": False, "error": f"Input audio not found: {input_audio_path}"}
 
-    out_root = Path(output_dir) if output_dir else (OUTPUTS_DIR / f"f0_split_{uuid.uuid4().hex[:8]}")
-    low_dir = out_root / "speaker_low_f0"
-    high_dir = out_root / "speaker_high_f0"
-    low_dir.mkdir(parents=True, exist_ok=True)
-    high_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(output_dir) if output_dir else (OUTPUTS_DIR / f"f0_split_{uuid.uuid4().hex[:8]}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = SCRIPTS_DIR / "f0_speaker_split.py"
 
-    snd = parselmouth.Sound(str(src))
-    sr = int(snd.sampling_frequency)
-    samples = snd.values[0]
-    pitch = snd.to_pitch(time_step=0.01, pitch_floor=60.0, pitch_ceiling=500.0)
-    f0_vals = pitch.selected_array["frequency"]
-    times = pitch.xs()
+    rc, out = _run_cmd([
+        sys.executable,
+        str(script),
+        str(src),
+        str(out_dir),
+        "--min_sec",
+        str(min_segment_sec),
+    ])
+    if rc != 0:
+        return {"ok": False, "error": "F0 speaker split failed", "output": out[-1000:]}
 
-    voiced = f0_vals[f0_vals > 0]
-    if len(voiced) < 10:
-        return {"status": "error", "message": "Insufficient voiced frames for F0 bimodal clustering."}
-
-    # 2-means clustering on log-F0
-    log_f0 = np.log(voiced)
-    c1, c2 = np.percentile(log_f0, 25), np.percentile(log_f0, 75)
-    for _ in range(15):
-        d1 = np.abs(log_f0 - c1)
-        d2 = np.abs(log_f0 - c2)
-        m1 = d1 <= d2
-        if np.any(m1):
-            c1 = float(np.mean(log_f0[m1]))
-        if np.any(~m1):
-            c2 = float(np.mean(log_f0[~m1]))
-    threshold_hz = float(np.exp(0.5 * (c1 + c2)))
-
-    # Segment into contiguous voiced chunks
-    segments = []
-    in_seg = False
-    start_t = 0.0
-    seg_f0s = []
-    for t, f0 in zip(times, f0_vals):
-        if f0 > 0:
-            if not in_seg:
-                in_seg = True
-                start_t = float(t)
-                seg_f0s = [float(f0)]
-            else:
-                seg_f0s.append(float(f0))
-        else:
-            if in_seg:
-                end_t = float(t)
-                if end_t - start_t >= min_segment_sec:
-                    segments.append((start_t, end_t, float(np.median(seg_f0s))))
-                in_seg = False
-
-    low_count, high_count = 0, 0
-    for idx, (st, et, med_f0) in enumerate(segments):
-        s_idx, e_idx = max(0, int(st * sr)), min(len(samples), int(et * sr))
-        clip = samples[s_idx:e_idx]
-        if med_f0 <= threshold_hz:
-            sf.write(str(low_dir / f"low_{idx:04d}.wav"), clip, sr)
-            low_count += 1
-        else:
-            sf.write(str(high_dir / f"high_{idx:04d}.wav"), clip, sr)
-            high_count += 1
+    clusters = {}
+    for sub in sorted(out_dir.iterdir()):
+        if sub.is_dir():
+            files = sorted([str(p) for p in sub.glob("*.wav")])
+            if files:
+                clusters[sub.name] = files
 
     return {
-        "status": "ok",
-        "threshold_hz": round(threshold_hz, 2),
-        "low_f0_dir": str(low_dir),
-        "low_f0_segments": low_count,
-        "high_f0_dir": str(high_dir),
-        "high_f0_segments": high_count,
+        "ok": True,
+        "output_dir": str(out_dir),
+        "clusters": clusters,
+        "raw_log": out[-800:],
     }
 
 
@@ -212,34 +212,65 @@ def rvc_train_model(
     epochs: int = 100,
     batch_size: int = 8,
     sample_rate: str = "48k",
+    ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
-    """Start an asynchronous RVC voice model training job in a background thread and return a task_id."""
-    ds_path = Path(dataset_dir) if dataset_dir else (DATASETS_DIR / model_name)
+    """Start an asynchronous RVC voice model training job (preprocess, feature extract, train, index)."""
+    policy = _get_current_policy(ctx)
+    max_epochs = policy.get("max_epochs")
+    if max_epochs is not None and epochs > int(max_epochs):
+        return {
+            "ok": False,
+            "error": "quota_exceeded",
+            "tier": policy.get("tier", "free"),
+            "max_epochs": int(max_epochs),
+            "requested_epochs": epochs,
+            "message": f"Requested epochs ({epochs}) exceeds the {max_epochs}-epoch limit for tier '{policy.get('tier', 'free')}'.",
+        }
+
+    ds_path = Path(dataset_dir) if dataset_dir else (DATASETS_DIR / model_name / "0_gt_wavs")
     if not ds_path.exists():
-        return {"status": "error", "message": f"Dataset directory not found: {ds_path}"}
+        return {"ok": False, "error": f"Dataset directory not found: {ds_path}"}
 
-    task_id = f"train_{uuid.uuid4().hex[:10]}"
-    model_out = MODELS_DIR / model_name
-    model_out.mkdir(parents=True, exist_ok=True)
+    task_id = uuid.uuid4().hex[:12]
+    model_out_dir = MODELS_DIR / model_name
+    model_out_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        sys.executable,
-        str(SCRIPTS_DIR / "run_train_pipeline.py"),
-        "--model-name", model_name,
-        "--dataset-dir", str(ds_path),
-        "--output-dir", str(model_out),
-        "--epochs", str(epochs),
-        "--batch-size", str(batch_size),
-        "--sample-rate", sample_rate,
-    ]
-    _update_task(task_id, status="queued", type="train", model_name=model_name, output_dir=str(model_out))
-    t = threading.Thread(
-        target=_run_subprocess_task,
-        args=(task_id, cmd, {"output_dir": str(model_out)}),
-        daemon=True,
-    )
-    t.start()
-    return {"status": "accepted", "task_id": task_id, "model_name": model_name}
+    with TASKS_LOCK:
+        TASKS[task_id] = {
+            "task_id": task_id,
+            "type": "train",
+            "model_name": model_name,
+            "status": "queued",
+            "log": "",
+        }
+
+    def _worker():
+        with TASKS_LOCK:
+            TASKS[task_id]["status"] = "running"
+        train_script = SCRIPTS_DIR / "train_pipeline.py"
+        rc, out = _run_cmd([
+            sys.executable,
+            str(train_script),
+            "--model_name", model_name,
+            "--dataset_dir", str(ds_path),
+            "--rvc_root", str(RVC_ROOT),
+            "--models_dir", str(MODELS_DIR),
+            "--epochs", str(epochs),
+            "--batch_size", str(batch_size),
+            "--sample_rate", sample_rate,
+        ])
+        with TASKS_LOCK:
+            TASKS[task_id]["status"] = "completed" if rc == 0 else "failed"
+            TASKS[task_id]["returncode"] = rc
+            TASKS[task_id]["log"] = out[-4000:]
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "status": "queued",
+        "message": f"Training started for model '{model_name}'. Poll rvc_get_task_status('{task_id}') for progress.",
+    }
 
 
 @mcp.tool()
@@ -251,57 +282,85 @@ def rvc_convert_media(
     f0_method: str = "rmvpe",
     index_rate: float = 0.75,
     chunk_seconds: int = 60,
+    ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
-    """Start an asynchronous pause-aware 60s chunked RVC inference and MP4 remuxing job, returning a task_id."""
+    """Convert voice in an audio or video file (e.g., .wav, .mp3, .mp4) using a trained RVC model. Preserves video stream if input is video."""
+    policy = _get_current_policy(ctx)
+    max_seconds = policy.get("max_convert_seconds")
+    if max_seconds is not None:
+        max_sec_int = int(max_seconds)
+        duration = _probe_media_duration_seconds(input_media_path)
+        if duration is not None and duration > float(max_sec_int):
+            return {
+                "ok": False,
+                "error": "quota_exceeded",
+                "tier": policy.get("tier", "free"),
+                "max_convert_seconds": max_sec_int,
+                "duration_seconds": round(duration, 2),
+                "message": f"Input media duration ({duration:.1f}s) exceeds the {max_sec_int}s single-conversion limit for tier '{policy.get('tier', 'free')}'.",
+            }
+        if duration is None and chunk_seconds > max_sec_int:
+            return {
+                "ok": False,
+                "error": "quota_exceeded",
+                "tier": policy.get("tier", "free"),
+                "max_convert_seconds": max_sec_int,
+                "message": f"chunk_seconds ({chunk_seconds}s) exceeds the {max_sec_int}s limit for tier '{policy.get('tier', 'free')}'.",
+            }
+
     src = Path(input_media_path)
     if not src.exists():
-        return {"status": "error", "message": f"Input media not found: {input_media_path}"}
+        return {"ok": False, "error": f"Input media not found: {input_media_path}"}
 
-    model_dir = MODELS_DIR / model_name
-    pths = sorted(model_dir.glob("*.pth")) if model_dir.exists() else []
-    if not pths:
-        direct_pth = MODELS_DIR / f"{model_name}.pth"
-        if direct_pth.exists():
-            pths = [direct_pth]
-    if not pths:
-        return {"status": "error", "message": f"No .pth model found for '{model_name}' in {MODELS_DIR}"}
+    pth_candidates = list((MODELS_DIR / model_name).glob("*.pth"))
+    if not pth_candidates:
+        pth_candidates = [p for p in MODELS_DIR.rglob("*.pth") if p.stem == model_name]
+    if not pth_candidates:
+        return {"ok": False, "error": f"Model '{model_name}' .pth not found under {MODELS_DIR}"}
 
-    indexes = sorted(model_dir.glob("*.index")) if model_dir.exists() else []
-    out_file = Path(output_path) if output_path else (OUTPUTS_DIR / f"{src.stem}_{model_name}{src.suffix}")
+    pth_path = pth_candidates[0]
+    idx_candidates = list(pth_path.parent.glob("*.index"))
+    idx_path = str(idx_candidates[0]) if idx_candidates else ""
+
+    out_file = Path(output_path) if output_path else (OUTPUTS_DIR / f"{src.stem}_rvc_{model_name}{src.suffix}")
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
-    task_id = f"infer_{uuid.uuid4().hex[:10]}"
+    infer_script = SCRIPTS_DIR / "infer_media.py"
     cmd = [
         sys.executable,
-        str(SCRIPTS_DIR / "run_infer_pipeline.py"),
+        str(infer_script),
         "--input", str(src),
         "--output", str(out_file),
-        "--model-path", str(pths[0]),
-        "--f0-up-key", str(f0_up_key),
-        "--f0-method", f0_method,
-        "--index-rate", str(index_rate),
-        "--chunk-seconds", str(chunk_seconds),
+        "--pth", str(pth_path),
+        "--f0_up_key", str(f0_up_key),
+        "--f0_method", f0_method,
+        "--index_rate", str(index_rate),
+        "--chunk_seconds", str(chunk_seconds),
+        "--rvc_root", str(RVC_ROOT),
     ]
-    if indexes:
-        cmd.extend(["--index-path", str(indexes[0])])
+    if idx_path:
+        cmd.extend(["--index", idx_path])
 
-    _update_task(task_id, status="queued", type="convert", model_name=model_name, output_path=str(out_file))
-    t = threading.Thread(
-        target=_run_subprocess_task,
-        args=(task_id, cmd, {"output_path": str(out_file)}),
-        daemon=True,
-    )
-    t.start()
-    return {"status": "accepted", "task_id": task_id, "output_path": str(out_file)}
+    rc, out = _run_cmd(cmd)
+    if rc != 0:
+        return {"ok": False, "error": "Conversion failed", "log": out[-2000:]}
+
+    return {
+        "ok": True,
+        "output_path": str(out_file),
+        "model_used": str(pth_path),
+        "log": out[-1000:],
+    }
 
 
 @mcp.tool()
 def rvc_get_task_status(task_id: str) -> Dict[str, Any]:
-    """Query the current status and logs of an asynchronous training or media conversion task."""
+    """Query status and logs of an asynchronous RVC training task."""
     with TASKS_LOCK:
-        if task_id not in TASKS:
-            return {"status": "not_found", "task_id": task_id}
-        return {"task_id": task_id, **TASKS[task_id]}
+        task = TASKS.get(task_id)
+        if not task:
+            return {"ok": False, "error": f"Unknown task_id: {task_id}"}
+        return {"ok": True, **task}
 
 
 if __name__ == "__main__":
@@ -309,4 +368,6 @@ if __name__ == "__main__":
     if transport == "stdio" or "--stdio" in sys.argv:
         mcp.run(transport="stdio")
     else:
-        mcp.run(transport="streamable-http")
+        app = mcp.streamable_http_app()
+        app.add_middleware(RVCQuotaAuthMiddleware)
+        uvicorn.run(app, host=HOST, port=PORT)
