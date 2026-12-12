@@ -1,0 +1,14 @@
+{
+  "name": "rvc-voice-mcp",
+  "version": "1.0.0",
+  "description": "Cloud-hosted RVC v2 voice cloning, Praat F0 multi-speaker isolation, and chunked video voice conversion MCP extension.",
+  "mcpServers": {
+    "rvc-voice-mcp": {
+      "httpUrl": "https://rvc-voice-mcp-cm2l5hcjeq-uc.a.run.app/mcp",
+      "headers": {
+        "Authorization": "Bearer ${RVC_MCP_API_KEY}"
+      }
+    }
+  },
+  "contextFileName": "SKILL.md"
+}
