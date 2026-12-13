@@ -1,7 +1,10 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "io.github.hzy9981/rvc-voice-mcp",
+  "title": "RVC Voice MCP",
   "description": "End-to-end RVC voice cloning, Praat F0 speaker isolation, and video dubbing MCP server.",
+  "website": "https://github.com/hzy9981/rvc-voice-mcp",
+  "icon": "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
   "repository": {
     "url": "https://github.com/hzy9981/rvc-voice-mcp",
     "source": "github"
