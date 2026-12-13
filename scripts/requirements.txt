@@ -1,0 +1,8 @@
+torch>=2.1.0
+torchaudio>=2.1.0
+numpy==1.26.4
+praat-parselmouth>=0.4.3
+soundfile>=0.12.1
+faiss-cpu>=1.7.4
+librosa>=0.10.1
+pyworld>=0.3.4
